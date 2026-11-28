@@ -28,7 +28,7 @@ dsm_err_t config_load(const char *path, dsm_config_t *out) {
     c.request_timeout_ms = 5000; c.request_retries = 2; c.connect_timeout_ms = 500;
     c.join_timeout_ms = 30000; c.barrier_timeout_ms = 60000;
     c.heartbeat_interval_ms = 1000; c.heartbeat_timeout_ms = 5000;
-    c.min_hold_us = 200; c.heartbeat_port_offset = 1000; c.wait_all_nodes = 1; c.release_memory = 1;
+    c.min_hold_us = 200; c.heartbeat_port_offset = 10; c.wait_all_nodes = 1; c.release_memory = 1;
     c.task_pool_size = 4; c.task_timeout_ms = 0; c.task_max_retries = 3;
 
     FILE *f = fopen(path, "r");
