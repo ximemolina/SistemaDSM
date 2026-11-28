@@ -234,7 +234,10 @@ dsm_err_t pager_on_fetch(page_id_t p, access_t acc, void *out) {
         else if (st == PAGE_PENDING_R || st == PAGE_PENDING_W) mprotect(app_base + p * psz, psz, PROT_NONE);
     }
     memcpy(out, sys_base + p * psz, psz);
-    if (to_invalid) punch(p);                            /* despues de copiar */
+    if (to_invalid) {
+        punch(p);                                        /* despues de copiar */
+        atomic_fetch_add(&st_inv, 1);                    /* invalidacion incluida en el FETCH de escritura */
+    }                        
     SULK(p);
     atomic_fetch_add(&st_fetch, 1);
     return DSM_OK;
