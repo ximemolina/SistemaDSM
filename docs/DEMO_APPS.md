@@ -70,86 +70,16 @@ En el escenario C, las aplicaciones ocupan más del 60 % de la memoria total del
 
 El asignador global busca primero un hueco en el rango del nodo que hace la reserva y, si no cabe, lo completa con memoria de otros nodos. En una reserva con nombre, el primer nodo que la pide determina dónde queda; por eso, en la práctica, muchas páginas de datos quedan en el rango de un solo nodo y los demás las acceden de forma remota. Esto es justamente lo que ejercita el DSM: el tráfico de páginas entre máquinas. En el escenario C, las reservas no caben en el rango de un nodo y se reparten entre ambos.
 
-## 6. Datos de prueba, estadísticas y rendimiento
 
-### 6.1. Pruebas de desarrollo (una sola máquina)
+## 6. Ejecución en el laboratorio
 
-Durante el desarrollo, ambas aplicaciones se probaron en una sola máquina (WSL2 Ubuntu, x86-64, gcc 15.2, `-O2 -pthread`, página de 4096 B) con nodos en `127.0.0.1`. Estas corridas validaron la lógica, pero **no son la evidencia de la entrega**: el tráfico pasa por el loopback y no por la red. Además, se hicieron con versiones anteriores del código:
-
-- Heat-3D todavía no tenía el punto caliente; la verificación era el error contra el campo lineal.
-- El contador de invalidaciones no incluía las que viajan dentro de un FETCH de escritura (ver §9, problema 8), por lo que el nodo 0 mostraba 0 invalidaciones.
-
-Resumen de esas corridas, como referencia de órdenes de magnitud:
-
-| Escenario de desarrollo | App | Páginas recibidas (n0 / n1) | Bytes TX (n0 / n1) | Tiempo total | Resultado |
-|---|---|---|---|---|---|
-| 2 nodos × 16 MiB | PageRank, N = 131 072 | 4 321 / 4 322 | 23.7 MB / 15.7 MB | 2.32 s | `suma=1.000000000`, PASS |
-| 2 nodos × 16 MiB | Heat-3D, NZ = 2048 | 3 615 / 3 614 | 20.3 MB / 10.9 MB | 1.83 s | PASS |
-| 2 nodos × 64 MiB | PageRank, N = 524 288 | 17 185 / 17 186 | 93.5 MB / 60.6 MB | 8.14 s | `suma=1.000000000`, PASS |
-| 2 nodos × 64 MiB | Heat-3D, NZ = 8192 | 14 368 / 14 367 | 59.6 MB / 63.8 MB | 6.22 s | PASS |
-
-### 6.2. Evidencia en el laboratorio (dos máquinas físicas)
-
-Cada nodo imprime su IP (`ip=...`), la línea `tiempos:`, sus contadores (`stats_local`) y el resultado, que se comparte por DSM para que ambos nodos reporten lo mismo. Completar con los logs de cada corrida:
-
-| Dato del log | PageRank M0 (n0) | PageRank M1 (n1) | Heat-3D M0 (n0) | Heat-3D M1 (n1) |
-|---|---|---|---|---|
-| `ip=` | | | | |
-| `memoria=` (MiB) | | | | |
-| `tiempos: init / calculo` (ms) | | | | |
-| `tiempos: paginas_rx / fallos / bytes_tx` | | | | |
-| `stats_local: faultR / faultW` | | | | |
-| `stats_local: rx / inv / fetch` | | | | |
-| `stats_local: txMsg / txBytes` | | | | |
-| Verificación | `suma=` | | `Limites` / `Difusion` | |
-| `RESULTADO` | | | | |
-
-Repetir la tabla para el escenario C (memoria amplia).
-
-Las IP distintas en las columnas M0 y M1 prueban que el espacio DSM cruzó la red: cuando un nodo lee una página cuyo dueño es el otro, `rx` crece en el lector y `fetch` en el dueño.
-
-### 6.3. Escalabilidad: 1, 2 y 4 nodos
-
-Se ejecuta **el mismo problema** (valores por defecto de cada app) con 1, 2 y 4 nodos, sin mapa de calor. La configuración `dsm1.conf` es una copia de `dsm.conf` con `max_nodes = 1`, `mem_per_node = 64M` y solo la línea del nodo 0.
-
-```sh
-# 1 nodo (solo M0)
-DSM_QUIET=1 ./run_suite.sh dsm1.conf "0" app_pagerank app_heat3d
-
-# 2 nodos
-DSM_QUIET=1 ./run_suite.sh dsm.conf "0" app_pagerank app_heat3d       # en M0
-DSM_QUIET=1 ./run_suite.sh dsm.conf "1" app_pagerank app_heat3d       # en M1
-
-# 4 nodos
-DSM_QUIET=1 ./run_suite.sh dsm4.conf "0 1" app_pagerank app_heat3d    # en M0
-DSM_QUIET=1 ./run_suite.sh dsm4.conf "2 3" app_pagerank app_heat3d    # en M1
-
-# Después de cada corrida
-grep -h tiempos build/suite/app_*_n*.log
-```
-
-Se toma el tiempo de cálculo máximo entre los nodos. Speedup = T₁ / Tₙ.
-
-| App | Nodos | Cálculo (ms) | Speedup | Páginas recibidas (total) | Bytes enviados (total) |
-|---|---|---|---|---|---|
-| PageRank | 1 | | 1.00 | | |
-| PageRank | 2 | | | | |
-| PageRank | 4 | | | | |
-| Heat-3D | 1 | | 1.00 | | |
-| Heat-3D | 2 | | | | |
-| Heat-3D | 4 | | | | |
-
-**Interpretación esperada.** El speedup depende de la relación entre cómputo y comunicación. En Heat-3D cada nodo solo intercambia los planos frontera con sus vecinos, así que la comunicación por paso es pequeña frente al cómputo. En PageRank cada nodo lee rangos de todo el grafo en cada iteración, y cada fallo de página cruza la red; es posible que con más nodos el tiempo aumente. Las columnas de páginas y bytes muestran ese costo de coherencia.
-
-## 7. Ejecución en el laboratorio
-
-### 7.1. Preparación
+### 6.1. Preparación
 
 Seguir la sección 4 del `README.md`: escribir las IP en `dsm.conf` y `dsm4.conf`, verificar con `md5sum` que ambas máquinas tienen la misma configuración, comprobar el UDP del heartbeat con `lab.sh` y compilar en cada máquina con `rm -rf build && make` (los binarios generados en otra máquina pueden requerir otra versión de glibc).
 
 Antes de cada aplicación: `pkill -f build/` en ambas máquinas.
 
-### 7.2. PageRank en dos máquinas
+### 6.2. PageRank en dos máquinas
 
 ```sh
 DSM_NODE_ID=0 ./build/app_pagerank dsm.conf 131072 16 12     # en M0
@@ -158,7 +88,7 @@ DSM_NODE_ID=1 ./build/app_pagerank dsm.conf 131072 16 12     # en M1
 
 Ambos nodos deben mostrar su IP, la línea `tiempos:`, sus estadísticas y `RESULTADO: PASS`; el nodo 0 imprime además `iter=`/`L1=` y `suma=1.000000000`.
 
-### 7.3. Heat-3D en dos máquinas
+### 6.3. Heat-3D en dos máquinas
 
 ```sh
 DSM_NODE_ID=0 ./build/app_heat3d dsm.conf 2048 8     # en M0
@@ -167,7 +97,7 @@ DSM_NODE_ID=1 ./build/app_heat3d dsm.conf 2048 8     # en M1
 
 El nodo 0 muestra el mapa de calor en cada paso y el bloque `VERIFICACION` con `Limites: OK`, `Difusion: OK` y `Simulacion: CORRECTA`. Ambos nodos deben terminar con `RESULTADO: PASS`.
 
-### 7.4. Escenario de memoria amplia
+### 6.4. Escenario de memoria amplia
 
 Generar `dsm.big.conf` en ambas máquinas (256 MiB por nodo y `barrier_timeout_ms = 300000`), como indica la sección 8 del `README.md`, y ejecutar:
 
@@ -182,7 +112,7 @@ DSM_NODE_ID=1 ./build/app_heat3d dsm.big.conf 40000 8             # en M1
 Estas corridas pueden tardar varios minutos. Si aparece `dsm_alloc fallo`, reducir `N` o `NZ`.
 
 
-## 8. Problemas presentados y soluciones
+## 7. Problemas presentados y soluciones
 
 1. **Normalización del vector de teletransporte.** La primera versión de PageRank usaba `pref(d) = w(d)/N`, y la suma de los rangos convergía a un valor distinto de 1 (`suma=0.999725600`). Se normalizó por `Σw` y la suma quedó exacta (`1.000000000`).
 2. ***False sharing* en los límites de partición.** `rowptr` tiene entradas de 4 B y `rank` de 8 B; si el corte entre nodos cae dentro de una página, cada escritura invalida la del vecino. Se alineó `N` a `1024 × nodos` entradas, y en Heat-3D un plano mide exactamente una página.
