@@ -1,4 +1,3 @@
-
 #include "../src/internal.h"
 #include "../lib/libdsm_math.h"
 #include <stdio.h>
@@ -204,6 +203,12 @@ int main(int argc, char **argv) {
         : 8;
 
     /*
+     * Con DSM_QUIET definida no se imprime el mapa de calor
+     * (para que no distorsione las mediciones de tiempo).
+     */
+    int quiet = getenv("DSM_QUIET") != NULL;
+
+    /*
      * Inicializacion DSM.
      */
     if (dsm_init(argv[1]) != DSM_OK) {
@@ -268,6 +273,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "dsm_alloc fallo\n");
         return 1;
     }
+
+    /*
+     * Medicion: inicio de la fase de inicializacion.
+     */
+    uint64_t t_start = dsm_now_ms();
 
     /*
      * Variables de control compartidas.
@@ -340,6 +350,13 @@ int main(int argc, char **argv) {
         return 2;
 
     /*
+     * Medicion: fin de la inicializacion, inicio del calculo.
+     */
+    uint64_t t_init = dsm_now_ms();
+    dsm_stats_t s0;
+    dsm_stats(&s0);
+
+    /*
      * Informacion inicial.
      */
     printf("[n%u ip=%s] app_heat3d "
@@ -360,7 +377,7 @@ int main(int argc, char **argv) {
     /*
      * Mostrar el estado inicial.
      */
-    if (me == 0) {
+    if (me == 0 && !quiet) {
 
         print_heatmap(
             cur, nx, nz,
@@ -461,13 +478,31 @@ int main(int argc, char **argv) {
          * Los resultados ya fueron calculados
          * y sincronizados por todos los nodos.
          */
-        if (me == 0) {
+        if (me == 0 && !quiet) {
 
             print_heatmap(
                 cur, nx, nz,
                 plane_elems, s, steps);
         }
     }
+
+    /*
+     * Medicion: fin del calculo.
+     */
+    uint64_t t_calc = dsm_now_ms();
+    dsm_stats_t s1;
+    dsm_stats(&s1);
+
+    printf("[n%u ip=%s] tiempos: init=%llu ms calculo=%llu ms (%.1f ms/paso) "
+           "paginas_rx=%llu fallos=%llu bytes_tx=%llu\n",
+           me, my_ip,
+           (unsigned long long)(t_init - t_start),
+           (unsigned long long)(t_calc - t_init),
+           (double)(t_calc - t_init) / (double)steps,
+           (unsigned long long)(s1.v[ST_PAGES_RX] - s0.v[ST_PAGES_RX]),
+           (unsigned long long)((s1.v[ST_FAULT_R] + s1.v[ST_FAULT_W]) -
+                                (s0.v[ST_FAULT_R] + s0.v[ST_FAULT_W])),
+           (unsigned long long)(s1.v[ST_TX_BYTES] - s0.v[ST_TX_BYTES]));
 
     /*
      * VERIFICACION DE RESULTADOS.
@@ -549,7 +584,14 @@ int main(int argc, char **argv) {
 
         double excess = *maxerr;
 
-        if (excess <= 1e-9)
+        /*
+         * Se separan las dos verificaciones para que el
+         * mensaje indique exactamente cual fallo.
+         */
+        int limites_ok = *failflag == 0.0;
+        int difundio = excess > 1e-9;
+
+        if (!difundio)
             *failflag = 1.0;
 
         printf("\n");
@@ -564,7 +606,10 @@ int main(int argc, char **argv) {
                (unsigned long long)hot_z);
 
         printf("Limites: %s\n",
-               *failflag == 0.0 ? "OK" : "FALLO");
+               limites_ok ? "OK" : "FALLO");
+
+        printf("Difusion: %s\n",
+               difundio ? "OK" : "FALLO");
 
         printf("Simulacion: %s\n",
                *failflag == 0.0
@@ -579,6 +624,14 @@ int main(int argc, char **argv) {
      */
     print_stats(me, nn, my_ip);
 
+    /*
+     * Reporte HTML de cada nodo (vista global desde ese nodo),
+     * antes de la barrera final para que los demas nodos sigan vivos.
+     */
+    char html[64];
+    snprintf(html, sizeof html, "reporte_heat3d_nodo%u.html", me);
+    dsm_write_html(html);
+
     if (dsm_barrier(BAR_DONE, nn) != DSM_OK)
         return 2;
 
@@ -592,4 +645,3 @@ int main(int argc, char **argv) {
 
     return bad;
 }
-

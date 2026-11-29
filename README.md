@@ -1,204 +1,368 @@
-# DSM: Memoria Compartida Distribuida con paginación bajo demanda y coherencia MSI
+# SistemaDSM
 
-Proyecto programado de IC-6600 Principios de Sistemas Operativos (TEC), II-2026.
-Autoras: Ximena Molina y Susana Feng.
+Memoria compartida distribuida con paginación bajo demanda y coherencia MSI, en espacio de usuario sobre Linux.
 
-Lenguaje: C. Plataforma: Linux x86-64.
+**IC-6600 Principios de Sistemas Operativos** · TEC · II Semestre 2026
+**Autoras:** Ximena Molina y Susana Feng · **Lenguaje:** C · **Plataforma:** Linux x86-64
+**Repositorio:** <!-- COMPLETAR: enlace al repositorio Git -->
 
-## Descripción
+---
 
-Varios procesos (nodos), en una o varias computadoras, aportan cada uno un bloque de memoria. El sistema los presenta como **una sola memoria compartida**: una aplicación lee y escribe con punteros normales sin saber en qué nodo están los datos.
+## 1. Qué es
 
-1. Cada nodo reserva el espacio global con `mmap` en la misma dirección base y marca como `PROT_NONE` las páginas que no tiene.
-2. Al tocar una de ellas, el kernel envía `SIGSEGV`. El handler calcula la página, detecta si fue lectura o escritura y encola la petición; un hilo la envía por TCP.
-3. Al llegar, la página se copia por una segunda vista de la memoria (`memfd_create`, doble mapeo), se abre el permiso con `mprotect` y la instrucción se reintenta.
-4. El protocolo **MSI** (Modified, Shared, Invalid) garantiza que nadie lea datos viejos.
-5. El **home** de cada página (por hash) lleva el directorio: quién tiene la versión modificada y quiénes tienen copia de solo lectura.
+Varios nodos, en distintas computadoras, aportan cada uno un bloque de memoria y el sistema los presenta como **una sola memoria compartida**. Las aplicaciones usan punteros normales; cuando tocan una página que no tienen, el `SIGSEGV` se intercepta, la página llega por TCP y la instrucción se reintenta.
 
-El detalle verificable de cada módulo, con referencias `archivo:línea`, está en `docs/CONTEXTO_IA.md`.
+- Cada nodo reserva el espacio global con `mmap` en la misma dirección base y protege con `PROT_NONE` lo que no tiene.
+- El protocolo **MSI** (*Modified, Shared, Invalid*) evita que un nodo lea datos viejos.
+- El **home** de cada página, y el coordinador de cada barrera y cada lock, se eligen por hash entre todos los nodos.
+- Membresía con `JOIN` / `NODE_LIST` y heartbeat UDP para detectar caídas.
+- **Extra 1:** ejecución distribuida de tareas (`dsm_spawn` / `dsm_wait`) con reintento si cae un nodo.
 
-## Qué incluye (Prototipo 2)
+---
 
-- MSI completo con invalidaciones para hasta 16 nodos, varios hilos por nodo.
-- Membresía (`JOIN`/`NODE_LIST`), heartbeat UDP con detección de nodos caídos y fallo rápido.
-- Dos pools de hilos (con espera y sin espera) que evitan deadlocks por agotamiento.
-- Asignación global con nombres (`dsm_alloc_named`), `dsm_barrier` y `dsm_lock`/`dsm_unlock`.
-- Write-back al apagar, liberación de RAM de páginas invalidadas (`PUNCH_HOLE`).
-- Estadísticas, tabla de páginas local y global, asignaciones por nodo y proceso, salida en texto y HTML.
-- **Extra 1: ejecución distribuida de tareas** (`dsm_spawn`/`dsm_wait`, planificación por carga, reintento si cae el nodo). Implementación en `src/tasks.c`; detalle en `docs/CONTEXTO_IA.md` §4.8. (`docs/EXTRA1.md` es una lista de pendientes, no una especificación de tareas.)
-- No incluye tolerancia a fallos (Extra 2). Limitaciones y decisiones en `docs/AVANCE3.md` §4 y correcciones en §6. **No existe `docs/CORRECCIONES.md`** pese a las referencias antiguas en `docs/AVANCE3.md:10,56`.
+## 2. Compilar
 
-**Estado del árbol:** las aplicaciones `app_matmul` y `app_counter` (documentadas en `docs/AVANCE3.md:20-21`) y los scripts `gen_conf.sh`, `run_n.sh`, `run_all.sh` **no están versionados**. Las fuentes de app presentes son `apps/test_basic.c`, `apps/test_task.c`, `apps/app_tasks.c`, `apps/app_pagerank.c` y `apps/app_heat3d.c`. Los scripts son `scripts/run_local.sh`, `run_apps.sh` y `run_3nodes.sh`. La demo de apps de gran memoria está en `docs/DEMO_APPS.md`.
-
-## Requisitos
-
-- Linux x86-64, kernel 4.17 o superior (`MAP_FIXED_NOREPLACE`), glibc con `memfd_create` (2.27+; hay respaldo con `shm_open`)
-- `gcc` y `make`
-- Verificar en cada máquina: `uname -m && uname -r && ldd --version`
-
-## Instalación y compilación
+En **cada máquina**, desde la raíz del repositorio:
 
 ```sh
-make
-./scripts/run_local.sh dsm.local.conf  # 2 nodos de test_basic, pero dsm.local.conf apunta a 127.0.0.1
+chmod +x run_suite.sh lab.sh scripts/*.sh
+rm -rf build && make
 ```
 
-`make` compila los 7 binarios declarados en `Makefile:11`. `make test` ejecuta `./scripts/run_local.sh dsm.conf`; en una sola máquina usa directamente `./scripts/run_local.sh dsm.local.conf`.
+Requisitos: Linux x86-64 con kernel ≥ 4.17, glibc ≥ 2.27, `gcc` y `make`.
 
-Si la carpeta está en una partición montada sin permiso de ejecución, copie el proyecto a otra ruta (por ejemplo `~/dsm`).
+---
 
-`make FALLBACK=1 build/test_basic` compila con la detección lectura/escritura por estado de página (para arquitecturas distintas de x86-64). `FALLBACK` es una variable, no un target.
+## 3. Configuración
 
-## Configuración (`dsm.conf`)
+Todos los nodos usan **el mismo** archivo `.conf`. El nodo propio se elige con la variable `DSM_NODE_ID`.
 
-Formato `clave = valor`; `#` comenta; los tamaños aceptan K/M/G. **Todos los nodos deben usar el mismo archivo.** El id propio se da con `DSM_NODE_ID`.
-
-Los valores por defecto viven en `src/config.c:25-32,76`; el `dsm.conf` incluido solo fija 8 claves y 2 líneas `node` (no hay `scripts/gen_conf.sh`).
-
-| Parámetro | Descripción | Por defecto |
+| Archivo | Nodos | Uso en la demo |
 |---|---|---|
-| `page_size` | Tamaño de página (potencia de 2, múltiplo del de sistema) | 4096 |
-| `mem_per_node` | Memoria que aporta cada nodo (igual para todos) | 16M |
-| `max_nodes` | Número de nodos de la corrida (1 a 16); debe coincidir con las líneas `node =` | 2 |
+| `dsm.conf` | 2 (uno por máquina) | Demo interactiva, `test_basic` y aplicaciones |
+| `dsm4.conf` | 4 (dos por máquina) | Batería de pruebas |
+| `dsm.big.conf` | 2 (uno por máquina) | Aplicaciones con más memoria (se genera en §8) |
+
+Parámetros principales:
+
+| Parámetro | Significado | Valor |
+|---|---|---|
+| `page_size` | Tamaño de página | 4096 |
+| `mem_per_node` | Memoria que aporta cada nodo (`K`/`M`/`G`) | 16M |
+| `max_nodes` | Cantidad de nodos; debe coincidir con las líneas `node =` | 2 |
 | `global_base_addr` | Dirección base común | `0x700000000000` |
-| `worker_pool_size` | Hilos del pool que puede bloquearse (`PAGE_REQUEST`) | 8 |
-| `nowait_pool_size` | Hilos del pool que nunca espera red (mínimo 2) | 4 |
-| `request_timeout_ms` / `request_retries` | Espera de una página y reenvíos antes de abortar | 5000 / 2 |
-| `connect_timeout_ms` | Timeout de conexión a un nodo | 500 |
-| `join_timeout_ms` / `wait_all_nodes` | `dsm_init` espera a todos los nodos | 30000 / 1 |
-| `barrier_timeout_ms` | Timeout de barrier y lock | 60000 |
-| `heartbeat_interval_ms` / `heartbeat_timeout_ms` | Latidos y umbral de nodo caído | 1000 / 5000 |
-| `heartbeat_port_offset` | Puerto UDP de latidos = puerto del nodo + offset | 1000 |
-| `min_hold_us` | Retención mínima de una página recién recibida en M | 200 |
-| `release_memory` | 1 = liberar RAM de páginas invalidadas ajenas | 1 |
-| `task_pool_size` | Hilos ejecutores de tareas (Extra 1) | 4 |
-| `task_timeout_ms` / `task_max_retries` | Espera de `dsm_wait` (0 = `barrier_timeout_ms`) y reenvíos de tareas `DSM_TASK_RETRY` | 0 / 3 |
-| `hash_seed` | Semilla del hash de home | 0 |
-| `max_payload` | Tamaño máximo de mensaje (0 = `page_size + 4352`) | `page_size + 4352` |
-| `node = <id> <host> <puerto>` | Un nodo (IP o nombre). Use el rango de puertos asignado a la pareja | — |
+| `request_timeout_ms` | Espera máxima por una página | 5000 |
+| `barrier_timeout_ms` | Espera máxima en barreras y locks | 60000 |
+| `heartbeat_port_offset` | Puerto UDP del heartbeat = puerto TCP + offset | 10 |
+| `node = <id> <ip> <puerto>` | Un nodo del clúster | — |
 
-Ejemplo para 3 nodos en la misma máquina: edite `dsm.conf`, cambie `max_nodes = 3` y añada `node = 2 127.0.0.1 9103` (los latidos UDP usan 9101/9102/9103 + 1000).
+Los puertos de esta pareja están en el rango **27800–27899**. La lista completa de parámetros y sus valores por defecto está en `src/config.c`.
 
-## Ejecución
+---
 
-El nodo propio se indica con la variable `DSM_NODE_ID` (obligatoria).
+## 4. Preparar las dos máquinas
+
+En esta guía, **M0** es la máquina del nodo 0 y **M1** la del nodo 1.
+
+**4.1. Obtener la IP de cada máquina:**
 
 ```sh
-# Una aplicación en 2 nodos, un proceso por nodo (terminales distintas o computadoras distintas)
-DSM_NODE_ID=0 ./build/test_basic dsm.conf
-DSM_NODE_ID=1 ./build/test_basic dsm.conf
-
-# O en una sola máquina con el script disponible
-./scripts/run_local.sh dsm.conf
-
-# Extra 1: test_task.c requiere >= 3 nodos (max_nodes=3 y 3 líneas node=)
-make build/test_task
-DSM_NODE_ID=0 ./build/test_task dsm.conf
-DSM_NODE_ID=1 ./build/test_task dsm.conf
-DSM_NODE_ID=2 ./build/test_task dsm.conf
-
-# Otra app disponible: app_tasks (compila desde apps/app_tasks.c)
-make build/app_tasks
-DSM_NODE_ID=0 ./build/app_tasks dsm.conf 96
-
-# Apps de gran memoria en DOS MAQUINAS (una terminal por máquina)
-./scripts/setup_lab.sh <ip_nodo0> <ip_nodo1>       # una sola vez; copie dsm.conf y dsm.lab2.conf a ambas
-# Maquina A:
-./scripts/run_lab_node.sh app_pagerank dsm.conf 0 131072 16 12
-# Maquina B:
-./scripts/run_lab_node.sh app_pagerank dsm.conf 1 131072 16 12
-# Segunda app, en paralelo y con otros puertos:
-./scripts/run_lab_node.sh app_heat3d dsm.lab2.conf 0 2048 8    # maquina A
-./scripts/run_lab_node.sh app_heat3d dsm.lab2.conf 1 2048 8    # maquina B
+ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1
 ```
 
-Detalle completo de investigación, adaptación, escenarios, métricas y guion de demo:
-`docs/DEMO_APPS.md`. Para smoke tests en una sola máquina: `./scripts/run_apps.sh` o
-`./scripts/run_3nodes.sh`.
+**4.2. Escribir las IP en la configuración** (el mismo cambio en ambas máquinas):
 
-Los binarios `test_stress`, `test_hb`, `test_leave`, `test_tasks`, `app_matmul` y `app_counter` que aparecen en informes antiguos no se pueden lanzar porque no hay fuente para ellos en `apps/`.
+- `dsm.conf`: el nodo 0 con la IP de M0 y el nodo 1 con la de M1.
+- `dsm4.conf`: los nodos 0 y 1 con la IP de M0, y los nodos 2 y 3 con la de M1.
 
-En computadoras distintas: use `scripts/setup_lab.sh` para fijar las IP reales, copie el mismo `dsm.conf` (y `dsm.lab2.conf`) a cada una, recompile ahí mismo y arranque un nodo por máquina con `scripts/run_lab_node.sh`. `DSM_VERBOSE=1` imprime contadores y eventos de membresía.
 
-### Nodo interactivo y consultas
+**4.3. Verificar el canal UDP del heartbeat:**
 
 ```sh
-DSM_NODE_ID=0 ./build/dsm_node dsm.conf
+bash lab.sh udp-recv     # en M1
+bash lab.sh udp-send     # en M0, mientras M1 escucha
 ```
 
-Comandos: `stats`, `local [n]`, `global [n]`, `allocs`, `html [archivo]`, `alloc <bytes> [nombre]`, `write <dir> <valor>`, `read <dir>`, `barrier <id> <n>`, `lock <id>`, `unlock <id>`, `quit`. El HTML se genera por nodo (`dsm_nodo<ID>.html` por defecto, `src/main.c:22`), de modo que varios nodos en una misma máquina no se mezclan.
+M1 debe mostrar 5 líneas `RECIBIDO de ...`. Si no llegan, los nodos se unirán pero luego se marcarán como caídos.
 
-## API
+---
+
+## 5. Demo interactiva: coherencia en vivo
+
+Muestra paso a paso el protocolo MSI, la asignación global, los locks y las barreras entre las dos máquinas.
+
+**Arranque:**
+
+```sh
+pkill -f build/                                  # en ambas máquinas
+DSM_NODE_ID=0 ./build/dsm_node dsm.conf          # en M0
+DSM_NODE_ID=1 ./build/dsm_node dsm.conf          # en M1
+```
+
+Ambos deben mostrar `nodo X listo`. Luego, en orden:
+
+| # | Máquina | Comando | Resultado esperado | Qué demuestra |
+|---|---|---|---|---|
+| 1 | M0 | `alloc 8192 demo` | `0x700000000000 (err 0)` | Reserva de 2 páginas en el espacio global |
+| 2 | M1 | `alloc 8192 demo` | La misma dirección | Asignación con nombre: mismo puntero en todos los nodos |
+| 3 | M1 | `allocs` | `demo`, 8192 bytes | La tabla de asignaciones está replicada |
+| 4 | M0 | `write 0x700000000000 42` | `ok` | Fallo de escritura: la página llega en **M** |
+| 5 | M0 | `local` | Página 0 en **M** | Estado local tras escribir |
+| 6 | M1 | `read 0x700000000000` | `42` | Fallo de lectura: la página viaja por la red |
+| 7 | M0 | `local` | Página 0 en **S** | M→S: el dueño baja a lectura compartida |
+| 8 | M1 | `write 0x700000000000 99` | `ok` | Escritura sobre una página compartida |
+| 9 | M0 | `local` | Página 0 ya no aparece (**I**) | La copia de M0 fue invalidada |
+| 10 | M0 | `read 0x700000000000` | `99` | M0 nunca lee el dato viejo |
+| 11 | M0 | `write 0x700000001000 7` | `ok` | Segunda página |
+| 12 | M1 | `read 0x700000001000` | `7` | |
+| 13 | M0 | `global` | Ambas páginas con home, dueño y copyset | Directorio distribuido de todo el sistema |
+| 14 | M0 | `stats` | `invalidaciones` ≥ 1 en ambos nodos | Contadores del protocolo de todos los nodos |
+| 15 | M0 | `lock 1` | `lock -> 0` | Obtiene el lock distribuido |
+| 16 | M1 | `lock 1` | **Se queda esperando** | Exclusión mutua |
+| 17 | M0 | `unlock 1` | M1 muestra `lock -> 0` | El lock pasa al otro nodo |
+| 18 | M1 | `unlock 1` | `unlock -> 0` | |
+| 19 | M0 | `barrier 5 2` | **Se queda esperando** | Barrera de 2 participantes |
+| 20 | M1 | `barrier 5 2` | Ambos muestran `barrier -> 0` | Ambos continúan juntos |
+| 21 | M0 | `write DIR 42` | Mensaje de error, el nodo sigue vivo | Validación de direcciones |
+| 22 | M0 | `html` | `dsm_nodo0.html -> ok` | Reporte HTML desde M0 |
+| 23 | M1 | `html` | `dsm_nodo1.html -> ok` | Reporte HTML desde M1 |
+| 24 | M0 | `quit` | | Cierre con write-back |
+| 25 | M1 | `quit` | | Cierre con write-back |
+
+Para ver los reportes: `xdg-open dsm_nodo0.html` en M0 y `xdg-open dsm_nodo1.html` en M1. Cada uno incluye nodos, estadísticas de todos los nodos, asignaciones, tabla de páginas local y directorio global.
+
+Otros comandos: `local [n]` y `global [n]` limitan la cantidad de filas; `html <archivo>` cambia el nombre del reporte.
+
+---
+
+## 6. Batería de pruebas (`run_suite.sh`)
+
+`run_suite.sh` lanza en cada máquina los nodos indicados, guarda un log por nodo en `build/suite/<test>_n<id>.log` e imprime `PASS` o `FALLO` por nodo. Al final muestra `SUITE: TODO PASS` si todo pasó. Un `rc=124` significa timeout; el detalle está en el log.
+
+Se ejecuta **el mismo comando casi a la vez** en ambas máquinas, cada una con sus ids. Antes de cada corrida: `pkill -f build/` en ambas.
+
+### 6.1. Prueba básica (2 nodos)
+
+```sh
+./run_suite.sh dsm.conf "0" test_basic     # en M0
+./run_suite.sh dsm.conf "1" test_basic     # en M1
+```
+
+**`test_basic`.** Prueba de extremo a extremo entre los dos nodos: ping-pong de 100 lecturas y escrituras alternadas (A), páginas aportadas por cada nodo escritas y leídas por el otro (D) y dos hilos por nodo incrementando 1000 veces palabras distintas de la misma página, para provocar *false sharing* (B). Esperado: `Test A/D/B ... OK` y `RESULTADO: PASS`.
+
+### 6.2. Pruebas del sistema (4 nodos)
+
+```sh
+./run_suite.sh dsm4.conf "0 1" test_msi test_locks test_alloc test_edge     # en M0
+./run_suite.sh dsm4.conf "2 3" test_msi test_locks test_alloc test_edge     # en M1
+```
+
+**`test_msi`: coherencia.** Recorre todas las transiciones del protocolo: varios lectores `I→S` (F1), escritor rotativo con invalidación durante 60 rondas (F2), upgrade `S→M` (F3), `M→S→M` (F4), un anillo de 100 pasos que detecta **lecturas desactualizadas** (F5), *false sharing* (F6), un acceso que cruza el límite de página (F7) y que los contadores de fallos, invalidaciones y fetch sean mayores que 0 (F8). Esperado: `F1…F8 OK`.
+
+**`test_locks`: exclusión mutua.** Un contador compartido incrementado 300 veces por nodo bajo lock debe dar el total exacto (L1); la invariante `a == b` se verifica dentro de la sección crítica y falla si el lock no entrega el dato más reciente (L2); dos locks independientes protegen regiones distintas sin bloquearse entre sí (L3). Esperado: `L1…L3 OK`.
+
+**`test_alloc`: asignador global.** `dsm_alloc_named` devuelve la misma dirección en todos los nodos (A1); nombres distintos no se solapan (A2); reservas concurrentes no producen bloques pisados (A3); una reserva imposible devuelve `NULL` sin colgarse (A4); la tabla de asignaciones está replicada (A5); `dsm_free` reutiliza el espacio y detecta la doble liberación (A6). Esperado: `A1…A6 OK`.
+
+**`test_edge`: casos límite del manejador de fallos.** Un acceso a `NULL` en un proceso hijo termina con un `SIGSEGV` normal, porque el manejador solo atiende direcciones del espacio DSM (E1); `read()` del kernel sobre un buffer DSM funciona cuando la página está residente (E2). Esperado: `E1, E2 OK`.
+
+### 6.3. Ejecución distribuida de tareas (4 nodos, por separado)
+
+`test_task` se ejecuta sola, en una corrida aparte de la batería:
+
+```sh
+pkill -f build/                                      # en ambas máquinas
+./run_suite.sh dsm4.conf "0 1" test_task             # en M0
+./run_suite.sh dsm4.conf "2 3" test_task             # en M1
+```
+
+Dura más de 60 s, porque los nodos que se caen a propósito esperan antes de salir.
+
+**`test_task`: Extra 1.** El nodo 0 lanza tareas a nodos específicos y a cualquier nodo; verifica el error ante una función inexistente, el balanceo de 30 tareas, datos de entrada y salida en el espacio DSM y tareas anidadas. Luego un nodo se cae a propósito: con `DSM_TASK_RETRY` la tarea se reintenta en otro nodo, sin reintento devuelve `DSM_ERR_NODE_DOWN`, y los siguientes envíos evitan al nodo caído. Esperado: `PASS` en todos los nodos.
+
+### 6.4. Estabilidad (opcional)
+
+Repite las pruebas de coherencia y locks 15 veces para descartar fallos intermitentes:
+
+```sh
+for i in $(seq 15); do ./run_suite.sh dsm4.conf "0 1" test_msi test_locks || break; done   # en M0
+for i in $(seq 15); do ./run_suite.sh dsm4.conf "2 3" test_msi test_locks || break; done   # en M1
+```
+
+---
+
+## 7. Aplicaciones
+
+Cada aplicación se ejecuta por separado, con un nodo en cada máquina. Ambos nodos corren el mismo programa con los mismos argumentos; la salida se ve en vivo en cada terminal. `dsm_init` espera hasta 30 s a que aparezca el otro nodo.
+
+Antes de cada aplicación: `pkill -f build/` en ambas máquinas.
+
+### 7.1. Multiplicación de matrices por tareas: `app_tasks`
+
+```sh
+DSM_NODE_ID=0 ./build/app_tasks dsm.conf 96     # en M0
+DSM_NODE_ID=1 ./build/app_tasks dsm.conf 96     # en M1
+```
+
+Argumento: `N`, tamaño de las matrices (N × N).
+
+Las matrices viven en el espacio DSM y la multiplicación se reparte en tareas que se ejecutan en ambos nodos con `dsm_spawn`. Al final, el resultado distribuido se compara con la multiplicación secuencial. Esperado: `app_tasks N=96 ... PASS`.
+
+### 7.2. PageRank distribuido: `app_pagerank`
+
+```sh
+DSM_NODE_ID=0 ./build/app_pagerank dsm.conf 131072 16 12     # en M0
+DSM_NODE_ID=1 ./build/app_pagerank dsm.conf 131072 16 12     # en M1
+```
+
+Argumentos:
+
+- `N` = 131072: vértices del grafo. Se redondea hacia arriba para alinear el reparto a páginas; el valor real aparece como `N=` en la salida.
+- `DEG` = 16: aristas que llegan a cada vértice.
+- `ITER` = 12: máximo de iteraciones; se detiene antes si converge.
+
+El grafo se guarda en formato CSR en el espacio DSM y cada nodo calcula el rango de su mitad de vértices leyendo los rangos del otro nodo. En cada iteración se acumula el cambio total con un lock y se sincroniza con barreras. El nodo 0 imprime `iter=` y `L1=` por iteración. Verifica que la suma de los rangos sea 1.0 y que la estructura del grafo esté intacta. Esperado: `RESULTADO: PASS` en ambos nodos.
+
+Memoria aproximada: `N × (4 × DEG + 20)` bytes, unos 11 MB con estos valores.
+
+### 7.3. Difusión de calor 3D: `app_heat3d`
+
+```sh
+DSM_NODE_ID=0 ./build/app_heat3d dsm.conf 2048 8     # en M0
+DSM_NODE_ID=1 ./build/app_heat3d dsm.conf 2048 8     # en M1
+```
+
+Argumentos:
+
+- `NZ` = 2048: planos del volumen en el eje Z. Cada plano ocupa exactamente una página.
+- `STEPS` = 8: pasos de tiempo de la simulación.
+
+Un volumen con un punto caliente en el centro se reparte por bloques de planos entre los nodos. En cada paso, cada nodo calcula sus planos y lee los planos frontera del otro nodo a través del DSM. El nodo 0 muestra en cada paso un mapa de calor a color del corte central. Verifica que los bordes no cambien, que no haya valores inválidos y que el calor se haya difundido. Esperado: `Simulacion: CORRECTA` y `RESULTADO: PASS`.
+
+Memoria aproximada: `2 × NZ × 4 KB`, unos 16 MB con estos valores.
+
+---
+
+## 8. Aplicaciones con más memoria
+
+**8.1. Generar la configuración grande** (en ambas máquinas, después de escribir las IP en `dsm.conf`):
+
+```sh
+sed -e 's/^mem_per_node.*/mem_per_node = 256M/' \
+    -e 's/^barrier_timeout_ms.*/barrier_timeout_ms = 300000/' \
+    dsm.conf > dsm.big.conf
+md5sum dsm.big.conf     # debe coincidir en M0 y M1
+```
+
+Cada nodo aporta 256 MB, para un total de **512 MB** de memoria compartida. El timeout de barrera se amplía porque las fases de inicialización tardan más.
+
+**8.2. `app_tasks` con matrices grandes:**
+
+```sh
+DSM_NODE_ID=0 ./build/app_tasks dsm.big.conf 512     # en M0
+DSM_NODE_ID=1 ./build/app_tasks dsm.big.conf 512     # en M1
+```
+
+Tres matrices de 512 × 512. El costo crece con N³, así que el límite aquí es el tiempo de cómputo más que la memoria.
+
+**8.3. `app_pagerank` con 4 millones de vértices (~340 MB):**
+
+```sh
+DSM_NODE_ID=0 ./build/app_pagerank dsm.big.conf 4000000 16 12     # en M0
+DSM_NODE_ID=1 ./build/app_pagerank dsm.big.conf 4000000 16 12     # en M1
+```
+
+**8.4. `app_heat3d` con 20 000 planos (~320 MB):**
+
+```sh
+DSM_NODE_ID=0 ./build/app_heat3d dsm.big.conf 20000 8     # en M0
+DSM_NODE_ID=1 ./build/app_heat3d dsm.big.conf 20000 8     # en M1
+```
+
+Cada aplicación imprime al inicio la memoria que usa (`memoria=... MiB`) y al final las estadísticas por nodo: páginas recibidas, fallos, mensajes y bytes enviados muestran cuánta memoria se movió entre las máquinas. Estas corridas pueden tardar varios minutos. Si aparece `dsm_alloc fallo`, reduzcan `N` o `NZ`.
+
+---
+
+## 9. Reportes y logs
+
+| Archivo | Se genera con | Contenido |
+|---|---|---|
+| `dsm_nodo<ID>.html` | Comando `html` de `dsm_node` | Vista del sistema desde ese nodo |
+| `reporte_*.html` | Al terminar cada aplicación | Estado del sistema al final de la corrida |
+| `build/suite/<test>_n<id>.log` | `run_suite.sh` | Salida completa de cada nodo |
+
+Todos se sobrescriben en cada corrida. Para conservar una corrida:
+
+```sh
+cp -r build/suite resultados_$(date +%H%M)
+```
+
+---
+
+## 10. API
+
+Declarada en `src/internal.h`:
 
 ```c
-#include "internal.h"                       /* en este proyecto el API vive en este encabezado */
+dsm_register_task(1, mi_funcion);                /* Extra 1: antes de dsm_init */
+dsm_init("dsm.conf");
 
-dsm_init("dsm.conf");                       /* espera a que estén todos los nodos */
-double *a = dsm_alloc_named("A", n * 8);    /* mismo puntero en todos los nodos que usen el nombre */
-void  *p = dsm_alloc(4096);                 /* asignación sin nombre */
-dsm_prefetch_write(a, n * 8);               /* pide permiso de escritura de una vez (evita 2 viajes) */
-a[0] = 1.0;                                 /* escritura normal: el DSM trae la página si hace falta */
-dsm_barrier(1, num_nodos);                  /* sincroniza a n participantes */
-dsm_lock(7); /* ... */ dsm_unlock(7);       /* exclusión mutua distribuida */
-dsm_stats_t s; dsm_stats(&s);               /* estadísticas de este nodo */
-dsm_register_task(1, mi_funcion);           /* Extra 1: antes de dsm_init, en todos los nodos */
-dsm_task_t t; dsm_spawn(1, &args, sizeof args, DSM_ANY_NODE, DSM_TASK_RETRY, &t);
-int64_t r; dsm_wait(t, &r);                 /* resultado de la tarea ejecutada en otro nodo */
-dsm_shutdown();                             /* devuelve las páginas modificadas y cierra */
+double *a = dsm_alloc_named("A", n * 8);         /* misma dirección en todos los nodos */
+void   *p = dsm_alloc(4096);
+dsm_prefetch_write(a, n * 8);                    /* pide las páginas en M de una vez */
+a[0] = 1.0;                                      /* el DSM trae la página si hace falta */
+
+dsm_barrier(1, num_nodos);
+dsm_lock(7);  /* sección crítica */  dsm_unlock(7);
+
+dsm_stats_t s;  dsm_stats(&s);                   /* dsm_stats_node(n, &s) para otro nodo */
+dsm_write_html("reporte.html");
+
+dsm_task_t t;  int64_t r;
+dsm_spawn(1, &args, sizeof args, DSM_ANY_NODE, DSM_TASK_RETRY, &t);
+dsm_wait(t, &r);
+
+dsm_free(p);
+dsm_shutdown();                                  /* write-back y cierre */
 ```
 
-| Función | Notas |
+Errores: `DSM_ERR_NOMEM`, `DSM_ERR_TIMEOUT`, `DSM_ERR_NODE_DOWN`, `DSM_ERR_BAD_ARG`, `DSM_ERR_PROTO`, `DSM_ERR_IO`. La documentación completa está en el informe técnico.
+
+---
+
+## 11. Estructura
+
+| Archivo | Responsabilidad |
 |---|---|
-| `dsm_init`, `dsm_shutdown` | Errores: `DSM_ERR_*` |
-| `dsm_alloc`, `dsm_alloc_named`, `dsm_free` | Devuelven `NULL` en error; `dsm_last_error()` da el código. `dsm_free` no reutiliza la memoria |
-| `dsm_barrier(id, n)`, `dsm_lock(id)`, `dsm_unlock(id)` | `n = 0` o `n > max_nodes` da `DSM_ERR_BAD_ARG`; participante caído da `DSM_ERR_TIMEOUT` |
-| `dsm_prefetch_write/read(ptr, len)` | Pistas de rendimiento |
-| `dsm_register_task`, `dsm_spawn`, `dsm_wait`, `dsm_waitin_all`, `dsm_task_status` | Ejecución distribuida (Extra 1), implementación en `src/tasks.c` |
-| `dsm_stats`, `dsm_stats_node`, `dsm_print_stats`, `dsm_print_local_pages`, `dsm_print_global_pages`, `dsm_print_allocs`, `dsm_write_html` | Consultas |
+| `src/config.c` | Lectura y validación del `.conf` |
+| `src/cluster.c` | Membresía, heartbeat UDP, hash del home y de los coordinadores |
+| `src/network.c` | Sockets TCP, hilo listener, pools de hilos, mensajes y RPC |
+| `src/pager.c` | `mmap`, doble mapeo, manejador de `SIGSEGV`, `mprotect`, estados MSI locales |
+| `src/directory.c` | Directorio en el home, fetch, invalidaciones, write-back |
+| `src/alloc.c`, `src/dsm.c` | Asignador global, barreras, locks y API pública |
+| `src/stats.c` | Estadísticas, tablas de páginas y reporte HTML |
+| `src/tasks.c` | Ejecución distribuida de tareas (Extra 1) |
+| `src/main.c` | Nodo interactivo `dsm_node` |
+| `apps/` | Pruebas (`test_*`) y aplicaciones (`app_*`) |
+| `scripts/`, `run_suite.sh`, `lab.sh` | Preparación del laboratorio y ejecución de pruebas |
 
-Códigos de error: `DSM_ERR_NOMEM`, `DSM_ERR_TIMEOUT`, `DSM_ERR_NODE_DOWN`, `DSM_ERR_BAD_ARG`, `DSM_ERR_PROTO`, `DSM_ERR_IO`.
+---
 
-Reglas para las aplicaciones: usar `dsm_alloc*` (no `malloc`) para los datos compartidos, alinear a página lo que escriben nodos distintos (evita *false sharing*) y sincronizar con `dsm_barrier` o `dsm_lock`.
+## 12. Limitaciones conocidas
 
-## Estructura del proyecto
+- **Membresía fija al inicio.** Los nodos se definen en el `.conf`; no se pueden agregar nodos con el sistema en ejecución.
+- **Asignador coordinado por el nodo 0.** La tabla de asignaciones se coordina en el nodo 0 y se replica en todos, por lo que `dsm_alloc` y `dsm_free` dependen de él. El resto está distribuido: home de páginas, barreras y locks se reparten por hash, y cualquier nodo consulta las estadísticas globales y genera su reporte. En las pruebas, el nodo 0 imprime el resumen global y es el maestro de `test_task` por convención.
+- **Sin tolerancia a fallos (Extra 2).** Las caídas se detectan y las operaciones afectadas fallan con `DSM_ERR_NODE_DOWN`, pero los datos de un nodo caído con páginas en estado M se pierden.
 
-```
-src/        config.c cluster.c network.c pager.c directory.c dsm.c stats.c tasks.c main.c internal.h
-apps/       test_basic.c, test_task.c, app_tasks.c, app_pagerank.c, app_heat3d.c
-tools/      print_sizes.c (imprime 6 tamaños; su page_local_t no es la del pager)
-scripts/    run_local.sh, run_apps.sh, run_3nodes.sh, run_lab_node.sh, setup_lab.sh
-configs     dsm.conf, dsm.lab2.conf, dsm.local.conf, dsm.local2.conf, dsm.local3.conf, dsm.local.big.conf
-docs/       AVANCE1.md, AVANCE2.md, AVANCE3.md, EXTRA1.md, DEMO_APPS.md
-Makefile    README.md
-```
+---
 
-| Módulo | Contenido |
+## 13. Problemas frecuentes
+
+| Síntoma | Solución |
 |---|---|
-| `pager.c` | `mmap`, doble mapeo, handler de `SIGSEGV`, `mprotect`, estados MSI, reintentos |
-| `network.c` | Sockets, listener, dos pools, framing, RPC, timeouts |
-| `cluster.c` | Membresía, heartbeat, hash de home, coordinadores |
-| `directory.c` | Directorio en el home, `FETCH`, invalidaciones, write-back |
-| `dsm.c` | API pública, alloc global, barrier, locks |
-| `tasks.c` | Ejecución distribuida de tareas (Extra 1) |
-| `stats.c`, `main.c` | Estadísticas, HTML, nodo interactivo |
-
-Archivos citados en documentos antiguos pero **inexistentes**: `scripts/gen_conf.sh`, `run_n.sh`, `run_all.sh`; los 6 apps ausentes listados arriba; `docs/CORRECCIONES.md`, `ENTREGABLE1.md`, `SIGUIENTES_PASOS.md`, `CAMBIOS_PROTOTIPO1.md`.
-
-## Problemas frecuentes
-
-| Síntoma | Causa probable |
-|---|---|
-| `make` se detiene por falta de `apps/...c` | El `Makefile:9` declara binarios sin fuente: ver comandos de compilación arriba |
-| `make test` falla | Ejecuta `scripts/run_all.sh`, que no está en el repo |
-| `Permission denied` al ejecutar `build/...` | Partición sin permiso de ejecución: copie el proyecto a otra ruta |
-| `mmap ... MAP_FIXED_NOREPLACE` falla | Dirección base ocupada o kernel anterior a 4.17: cambie `global_base_addr` en todos los nodos |
-| `bind/listen` o `heartbeat bind` falla | Puerto en uso: cambie los puertos (el UDP usa puerto + `heartbeat_port_offset`) |
-| `dsm_init` termina con `DSM_ERR_TIMEOUT` | No todos los nodos arrancaron en `join_timeout_ms`, o `max_nodes` no coincide con las líneas `node =` |
-| `DSM_ERR_TIMEOUT ... pagina=N home=nodo M` y salida 70 | El home o el owner de esa página no responde: revise ese nodo |
-| `falta variable de entorno DSM_NODE_ID` | Defina `DSM_NODE_ID` antes de ejecutar |
-
-Más diagnóstico en `docs/CONTEXTO_IA.md` §7. Si vas a ejecutar en el laboratorio (con o sin IA), sigue el protocolo de `docs/CONTEXTO_IA.md` §12-13 y **llena el Apéndice A con tus logs reales**: ahí queda la evidencia para la siguiente persona, sin depender de los autores.
-
-## Limitaciones
-
-Sin tolerancia a fallos: si un nodo cae con páginas en estado M, esos datos se pierden, y el directorio de un home caído también. El nodo 0 coordina las asignaciones (`dsm_alloc`). Según `docs/AVANCE3.md:14` se probó hasta con 8 nodos en una máquina de 1 núcleo; las fuentes de esa batería no están en este árbol y no se pudieron ejecutar aquí. Falta la prueba multicore y entre computadoras físicas.
+| `dsm_init` termina con `DSM_ERR_TIMEOUT` | Falta un nodo, la IP no coincide con su línea `node =` o los `.conf` difieren entre máquinas (§4). |
+| Los nodos se unen y luego se marcan como caídos | El heartbeat UDP no llega: verifique con `lab.sh udp-send` / `udp-recv`. |
+| `bind/listen` o `heartbeat bind` falla | Quedó un proceso anterior: `pkill -f build/` en ambas máquinas. |
+| `rc=124` en `run_suite.sh` | Timeout: revise `build/suite/<test>_n<id>.log`. |
+| `Permission denied` (código 126) | `rm -rf build && make`. |
+| `dsm_alloc fallo` | La aplicación pide más memoria que la configurada: reduzca los argumentos o use `dsm.big.conf`. |
+| Falla `mmap` con `MAP_FIXED_NOREPLACE` | Dirección base ocupada: cambie `global_base_addr` en **todos** los `.conf`. |

@@ -83,6 +83,9 @@ int main(int argc, char **argv) {
     double *ctrl = (double *)dsm_alloc_named("pr_ctrl", (size_t)c->page_size * 2);
     if (!row || !src || !rank || !next || !ctrl) { fprintf(stderr, "dsm_alloc fallo\n"); return 1; }
 
+    /* Medicion: inicio de la fase de inicializacion */
+    uint64_t t_start = dsm_now_ms();
+
     volatile double *delta_acc = ctrl;
     volatile double *sum_acc = ctrl + 1;
     volatile double *failflag = ctrl + 2;
@@ -101,6 +104,10 @@ int main(int argc, char **argv) {
     if (d1 == n) row[n] = (uint32_t)edges;
     if (me == 0) { *delta_acc = 0.0; *sum_acc = 0.0; *failflag = 0.0; *conv = 0.0; }
     if (dsm_barrier(BAR_INIT, nn) != DSM_OK) return 2;
+
+    /* Medicion: fin de la inicializacion, inicio del calculo */
+    uint64_t t_init = dsm_now_ms();
+    dsm_stats_t s0; dsm_stats(&s0);
 
     printf("[n%u ip=%s] app_pagerank N=%llu DEG=%u E=%llu nodos=%u memoria=%.2f MiB\n",
            me, my_ip, (unsigned long long)n, deg, (unsigned long long)edges, nn,
@@ -134,6 +141,19 @@ int main(int argc, char **argv) {
         if (stop) { used_iter = it; break; }
     }
 
+    /* Medicion: fin del calculo */
+    uint64_t t_calc = dsm_now_ms();
+    dsm_stats_t s1; dsm_stats(&s1);
+    printf("[n%u ip=%s] tiempos: init=%llu ms calculo=%llu ms (%.1f ms/iter) "
+           "paginas_rx=%llu fallos=%llu bytes_tx=%llu\n",
+           me, my_ip,
+           (unsigned long long)(t_init - t_start),
+           (unsigned long long)(t_calc - t_init),
+           (double)(t_calc - t_init) / (double)used_iter,
+           (unsigned long long)(s1.v[ST_PAGES_RX] - s0.v[ST_PAGES_RX]),
+           (unsigned long long)((s1.v[ST_FAULT_R] + s1.v[ST_FAULT_W]) - (s0.v[ST_FAULT_R] + s0.v[ST_FAULT_W])),
+           (unsigned long long)(s1.v[ST_TX_BYTES] - s0.v[ST_TX_BYTES]));
+
     double local_sum = 0.0;
     for (uint64_t d = d0; d < d1; d++) local_sum += rank[d];
     if (dsm_lock(6) != DSM_OK) return 3;
@@ -156,7 +176,12 @@ int main(int argc, char **argv) {
     }
     print_stats(me, nn, my_ip);
     if (me == 0) *failflag = (double)bad;
-    if (me == 0) dsm_write_html("reporte_pagerank.html");
+
+    /* Reporte HTML de cada nodo (vista global desde ese nodo), antes de la barrera final */
+    char html[64];
+    snprintf(html, sizeof html, "reporte_pagerank_nodo%u.html", me);
+    dsm_write_html(html);
+
     if (dsm_barrier(BAR_DONE, nn) != DSM_OK) return 2;
     bad = *failflag != 0.0;
     dsm_shutdown();

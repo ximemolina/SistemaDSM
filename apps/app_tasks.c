@@ -78,8 +78,15 @@ int main(int argc, char **argv) {
         for (uint32_t n = 0; n < nn; n++) printf("%snodo%u=%d", n ? " " : "", n, per[n]);
         printf("), %llu ms: %s\n", (unsigned long long)ms, bad ? "FALLO" : "PASS");
     }
-    if (me == 0) dsm_write_html("reporte_matrices.html");
+    /* Todos esperan a que el nodo 0 termine; asi el reporte refleja el trabajo hecho */
     if (dsm_barrier(1, nn) != DSM_OK) return 2;
+
+    /* Reporte HTML de cada nodo (vista global desde ese nodo), con todos aun vivos */
+    char html[64];
+    snprintf(html, sizeof html, "reporte_tasks_nodo%u.html", me);
+    dsm_write_html(html);
+
+    if (dsm_barrier(2, nn) != DSM_OK) return 2;
     dsm_shutdown();
     return bad;
 }
