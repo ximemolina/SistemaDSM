@@ -23,6 +23,16 @@ static double analytic(int x, int y, uint64_t z) {
 }
 
 /*
+ * Nodo maestro: inicializa las variables de control, muestra el mapa
+ * de calor, verifica e imprime el resumen global.
+ * Se elige con DSM_MASTER (por defecto 0); debe valer lo mismo en todos los nodos.
+ */
+static uint32_t pick_master(void) {
+    const char *m = getenv("DSM_MASTER");
+    return m ? (uint32_t)atoi(m) : 0;
+}
+
+/*
  * Visualiza un corte XY del volumen 3D.
  *
  * Los colores representan cuanto ha aumentado
@@ -39,14 +49,15 @@ static void print_heatmap(double *cur,
                           uint64_t nz,
                           uint64_t plane_elems,
                           uint32_t step,
-                          uint32_t steps) {
+                          uint32_t steps,
+                          uint32_t me) {
 
     uint64_t z = nz / 2;
 
     printf("\n");
     printf("\033[1;36m");
-    printf("========== HEAT3D | PASO %u/%u ==========\n",
-           step, steps);
+    printf("========== HEAT3D | PASO %u/%u | nodo %u ==========\n",
+           step, steps, me);
     printf("\033[0m");
 
     printf("Corte central XY | Z=%llu\n\n",
@@ -121,6 +132,7 @@ static void print_heatmap(double *cur,
  * Estadisticas del sistema DSM.
  */
 static void print_stats(uint32_t me,
+                        uint32_t master,
                         uint32_t nn,
                         const char *ip) {
 
@@ -148,7 +160,7 @@ static void print_stats(uint32_t me,
                (unsigned long long)local.v[ST_TX_MSGS],
                (unsigned long long)local.v[ST_TX_BYTES]);
 
-    if (me != 0)
+    if (me != master)
         return;
 
     for (uint32_t n = 0; n < nn; n++) {
@@ -157,17 +169,17 @@ static void print_stats(uint32_t me,
 
         if (dsm_stats_node(n, &s) != DSM_OK) {
 
-            printf("[n0] stats n%u no disponibles\n", n);
+            printf("[n%u] stats n%u no disponibles\n", me, n);
             continue;
         }
 
-        printf("[n0] stats n%u: "
+        printf("[n%u] stats n%u: "
                "I=%llu S=%llu M=%llu "
                "faultR=%llu faultW=%llu "
                "rx=%llu inv=%llu fetch=%llu "
                "punch=%llu txMsg=%llu txBytes=%llu\n",
 
-               n,
+               me, n,
 
                (unsigned long long)s.v[ST_PAGES_I],
                (unsigned long long)s.v[ST_PAGES_S],
@@ -188,7 +200,7 @@ int main(int argc, char **argv) {
     if (argc < 2) {
 
         fprintf(stderr,
-                "uso: %s dsm.conf [NZ] [STEPS]\n",
+                "uso: [DSM_MASTER=n] %s dsm.conf [NZ] [STEPS]\n",
                 argv[0]);
 
         return 1;
@@ -221,6 +233,14 @@ int main(int argc, char **argv) {
 
     uint32_t nn = c->max_nodes;
     uint32_t me = cluster_self_id();
+    uint32_t master = pick_master();
+
+    if (master >= nn) {
+
+        fprintf(stderr, "DSM_MASTER=%u fuera de rango (0..%u)\n",
+                master, nn - 1);
+        return 1;
+    }
 
     node_info_t self_info;
 
@@ -339,7 +359,7 @@ int main(int argc, char **argv) {
     /*
      * Inicializacion de variables compartidas.
      */
-    if (me == 0) {
+    if (me == master) {
 
         *checksum = 0.0;
         *maxerr = 0.0;
@@ -361,7 +381,7 @@ int main(int argc, char **argv) {
      */
     printf("[n%u ip=%s] app_heat3d "
            "NX=%llu NY=%u NZ=%llu "
-           "steps=%u nodos=%u memoria=%.2f MiB\n",
+           "steps=%u nodos=%u maestro=n%u%s memoria=%.2f MiB\n",
 
            me,
            my_ip,
@@ -370,6 +390,8 @@ int main(int argc, char **argv) {
            (unsigned long long)nz,
            steps,
            nn,
+           master,
+           me == master ? " (este nodo)" : "",
 
            (double)(2 * buf_bytes +
                     2 * c->page_size) / 1048576.0);
@@ -377,11 +399,11 @@ int main(int argc, char **argv) {
     /*
      * Mostrar el estado inicial.
      */
-    if (me == 0 && !quiet) {
+    if (me == master && !quiet) {
 
         print_heatmap(
             cur, nx, nz,
-            plane_elems, 0, steps);
+            plane_elems, 0, steps, me);
     }
 
     /*
@@ -389,7 +411,7 @@ int main(int argc, char **argv) {
      */
     for (uint32_t s = 1; s <= steps; s++) {
 
-        if (me == 0)
+        if (me == master)
             *checksum = 0.0;
 
         /*
@@ -457,10 +479,10 @@ int main(int argc, char **argv) {
         if (dsm_barrier(BAR_LOCK + s, nn) != DSM_OK)
             return 2;
 
-        if (me == 0) {
+        if (me == master) {
 
-            printf("\n[n0] step=%u suma=%.6f\n",
-                   s, *checksum);
+            printf("\n[n%u] step=%u suma=%.6f\n",
+                   me, s, *checksum);
         }
 
         /*
@@ -473,16 +495,16 @@ int main(int argc, char **argv) {
         nxt = tmp;
 
         /*
-         * Visualizacion desde el nodo 0.
+         * Visualizacion desde el nodo maestro.
          *
          * Los resultados ya fueron calculados
          * y sincronizados por todos los nodos.
          */
-        if (me == 0 && !quiet) {
+        if (me == master && !quiet) {
 
             print_heatmap(
                 cur, nx, nz,
-                plane_elems, s, steps);
+                plane_elems, s, steps, me);
         }
     }
 
@@ -578,9 +600,9 @@ int main(int argc, char **argv) {
         return 2;
 
     /*
-     * Validacion final en nodo 0.
+     * Validacion final en el nodo maestro.
      */
-    if (me == 0) {
+    if (me == master) {
 
         double excess = *maxerr;
 
@@ -595,7 +617,7 @@ int main(int argc, char **argv) {
             *failflag = 1.0;
 
         printf("\n");
-        printf("========== VERIFICACION ==========\n");
+        printf("========== VERIFICACION (nodo %u) ==========\n", me);
 
         printf("Aumento maximo de temperatura: %.9f\n",
                excess);
@@ -616,13 +638,13 @@ int main(int argc, char **argv) {
                    ? "CORRECTA"
                    : "FALLO");
 
-        printf("==================================\n");
+        printf("============================================\n");
     }
 
     /*
      * Estadisticas del sistema DSM.
      */
-    print_stats(me, nn, my_ip);
+    print_stats(me, master, nn, my_ip);
 
     /*
      * Reporte HTML de cada nodo (vista global desde ese nodo),
