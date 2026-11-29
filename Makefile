@@ -9,7 +9,7 @@ endif
 LIB     := src/config.c src/cluster.c src/network.c src/pager.c src/directory.c src/alloc.c src/dsm.c src/stats.c src/tasks.c
 MATHLIB := build/libdsm_math.a
 LDLIBS  := -lm -lrt
-BINS := test_basic test_task app_tasks app_pagerank app_heat3d test_msi test_locks test_alloc test_edge dsm_node print_sizes
+BINS := test_basic test_task app_tasks app_pagerank app_heat3d test_msi test_locks test_alloc test_edge dsm_node
 
 all: $(addprefix build/,$(BINS))
 
@@ -23,15 +23,9 @@ $(MATHLIB): lib/libdsm_math.c lib/libdsm_math.h | build
 build/dsm_node: src/main.c $(LIB) $(MATHLIB) src/internal.h | build
 > $(CC) $(CFLAGS) -o $@ src/main.c $(LIB) $(MATHLIB) $(LDLIBS)
 
-build/print_sizes: tools/print_sizes.c $(MATHLIB) src/internal.h | build
-> $(CC) $(CFLAGS) -o $@ tools/print_sizes.c $(MATHLIB) $(LDLIBS)
-
 build/%: apps/%.c apps/test_util.h $(LIB) $(MATHLIB) src/internal.h | build
 > $(CC) $(CFLAGS) -o $@ $< $(LIB) $(MATHLIB) $(LDLIBS)
 
-test: all
-> ./scripts/run_local.sh dsm.conf
-
 clean:
 > rm -rf build
-.PHONY: all test clean
+.PHONY: all clean
