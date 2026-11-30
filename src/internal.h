@@ -14,7 +14,10 @@
  *     (FETCH_REPLY, ACK). Sus respuestas las procesan INLINE o POOL, nunca otro
  *     POOL_WAIT. Asi el agotamiento de este pool no puede producir deadlock.
  *  5. El hilo de red y los pools escriben paginas SOLO por la vista del sistema.
- *  6. El handler de SIGSEGV solo usa funciones async-signal-safe.
+ *  6. El handler de SIGSEGV es sincrono: lo ejecuta el propio hilo de la aplicacion,
+ *     que nunca mantiene locks del pager al tocar memoria DSM. Por eso puede tomar
+ *     mutexes breves y esperar en un semaforo; no hace operaciones de red (eso lo
+ *     hace el hilo emisor).
  */
 #ifndef DSM_INTERNAL_H
 #define DSM_INTERNAL_H
@@ -130,7 +133,9 @@ typedef struct {
  
 typedef struct { uint64_t page; uint32_t owner; uint64_t copyset; uint8_t dirty; } dir_snap_t;
  
-/* Entrada de la tabla de asignaciones (en el coordinador, nodo 0) */
+/* Entrada de la tabla de asignaciones (tabla replicada en todos los nodos;
+   cada alta o baja se anuncia por broadcast con MSG_ALLOC_ANNOUNCE) 
+*/
 typedef struct {
     uint32_t node, pid, seq; uint8_t live;
     uint64_t addr, size; char name[DSM_NAME_LEN];
